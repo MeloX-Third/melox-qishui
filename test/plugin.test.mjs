@@ -30,3 +30,18 @@ test('preview streams retain their preview status and encrypted variants remain 
   assert.equal((await resolve(video)).type, 'preview');
   assert.equal((await resolve({...video, spade_a: 'encrypted'})).type, 'unavailable');
 });
+
+
+test('search retains native resource IDs and advertised audio quality', async () => {
+  const result = await plugin.search('song', 1, 10, host(() => ({ tracks: [{
+    id: '9007199254740993', name: 'Song', artists: [{ id: '2', name: 'Artist' }],
+    album: { id: '3', name: 'Album' }, bitrate: 320, is_playable: false,
+  }] })));
+  const track = result.items[0];
+  assert.equal(track.id, '9007199254740993');
+  assert.equal(track.artists[0].id, '2');
+  assert.equal(track.album.id, '3');
+  assert.equal(track.bestBitrate, 320000);
+  assert.equal(track.bestQuality, 'high');
+  assert.equal(track.availability, 'unknown');
+});

@@ -32,13 +32,23 @@
     const id = identity(item.id);
     const title = text(item.name) || text(item.trackName);
     if (!id || !title) return null;
-    const artists = records(item.artists).map(artist => text(artist.name) || text(artist.simple_display_name) || text(artist.user_info?.nickname)).filter(Boolean);
+    const artists = records(item.artists).flatMap(artist => {
+      const name = text(artist.name) || text(artist.simple_display_name) || text(artist.user_info?.nickname);
+      const id = identity(artist.id);
+      return name ? [{ name: name.slice(0, 512), ...(id ? { id } : {}) }] : [];
+    });
     const album = text(item.album?.name);
+    const albumId = identity(item.album?.id);
     const duration = Number(item.duration ?? item.duration_ms);
+    const rawBitrate = Math.max(0, ...['bit_rate', 'bitrate', 'max_bitrate', 'br'].map(key => Number(item[key])).filter(Number.isSafeInteger));
+    const bitrate = rawBitrate < 10000 ? rawBitrate * 1000 : rawBitrate;
+    const bestQuality = bitrate >= 900000 ? 'lossless' : bitrate >= 256000 ? 'high' : 'standard';
     return {
       id, title: title.slice(0, 1024),
-      artists: (artists.length ? artists : ['未知歌手']).slice(0, 32).map(name => ({ name: name.slice(0, 512) })),
-      ...(album ? { album: { name: album.slice(0, 1024) } } : {}),
+      artists: artists.length ? artists.slice(0, 32) : [{ name: '未知歌手' }],
+      ...(album ? { album: { name: album.slice(0, 1024), ...(albumId ? { id: albumId } : {}) } } : {}),
+      availability: item.is_playable === false ? 'unknown' : 'playable',
+      ...(bitrate > 0 && bitrate <= 2147483647 ? { bestBitrate: bitrate, bestQuality } : {}),
       ...(Number.isInteger(duration) && duration > 0 && duration <= 86400000 ? { durationMs: duration } : {}),
     };
   }
