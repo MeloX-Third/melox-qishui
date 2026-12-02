@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+(() => {
+  const pc = 'https://api.qishui.com';
+  const mobile = 'https://beta-luna.douyin.com';
+  const records = value => Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : [];
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  const identity = value => {
+    const id = typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : '';
+    return /^[1-9][0-9]{0,31}$/.test(id) ? id : '';
+  };
+  const fail = code => { throw { code }; };
+
+  async function request(host, origin, path, { query = {}, body } = {}) {
+    const parameters = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+    const response = await host.http.request({
+      url: origin + path + (parameters ? `?${parameters}` : ''),
+      headers: { Accept: 'application/json' },
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+    });
+    if (response.status === 429) fail('RATE_LIMITED');
+    if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
+    if (response.status === 404) fail('NOT_FOUND');
+    if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
+    const data = JSON.parse(response.body);
+    if (!data || Number(data.status_code ?? data.error_code ?? data.status_info?.status_code ?? 0) !== 0) fail('PLUGIN_ERROR');
+    return data;
+  }
+
+  function track(resource) {
+    const entity = resource.entity ?? resource;
+    const item = entity.track_wrapper?.track ?? entity.track ?? entity;
+    const id = identity(item.id);
+    const title = text(item.name) || text(item.trackName);
+    if (!id || !title) return null;
+    const artists = records(item.artists).map(artist => text(artist.name) || text(artist.simple_display_name) || text(artist.user_info?.nickname)).filter(Boolean);
+    const album = text(item.album?.name);
+    const duration = Number(item.duration ?? item.duration_ms);
+    return {
+      id, title: title.slice(0, 1024),
+      artists: (artists.length ? artists : ['未知歌手']).slice(0, 32).map(name => ({ name: name.slice(0, 512) })),
+      ...(album ? { album: { name: album.slice(0, 1024) } } : {}),
+      ...(Number.isInteger(duration) && duration > 0 && duration <= 86400000 ? { durationMs: duration } : {}),
+    };
+  }
+
+  function playlist(resource) {
+    const entity = resource.entity ?? resource;
+    const item = entity.playlist ?? entity;
+    const id = identity(item.id);
+    const title = text(item.title) || text(item.name);
+    const count = Number(item.count_tracks ?? item.track_count);
+    if (!id || !title) return null;
+    return { id, title: title.slice(0, 1024), ...(Number.isInteger(count) && count >= 0 && count <= 2147483647 ? { trackCount: count } : {}) };
+  }
+
+  const unique = list => [...new Map(list.filter(Boolean).map(item => [item.id, item])).values()];
+  async function pageFor(host, key, page, pageSize, initialCursor, fetchPage) {
+    // Keep cursor state scoped to one query and page size per operation.
+    let state;
+    try { state = JSON.parse(await host.storage.get(key.kind) ?? 'null'); } catch (_) { state = null; }
+    if (page === 1 || state?.identity !== key.identity) state = { identity: key.identity, pages: { 1: { cursor: initialCursor, offset: 0 } } };
+    const entry = state.pages[page];
+    if (!entry) return { items: [], page, pageSize, hasMore: false };
+    const result = await fetchPage(entry.cursor);
+    const items = result.items.slice(entry.offset, entry.offset + pageSize);
+    const remaining = entry.offset + pageSize < result.items.length;
+    const hasMore = remaining || Boolean(result.next && result.next !== entry.cursor);
+    if (hasMore) {
+      state.pages[page + 1] = remaining
+        ? { cursor: entry.cursor, offset: entry.offset + pageSize }
+        : { cursor: result.next, offset: 0 };
+    } else delete state.pages[page + 1];
+    for (const position of Object.keys(state.pages)) if (Number(position) < page - 10) delete state.pages[position];
+    await host.storage.set(key.kind, JSON.stringify(state));
+    return { items, page, pageSize, hasMore };
+  }
+
+  const seo = (host, id) => request(host, mobile, '/luna/h5/seo_track', { query: { track_id: id, device_platform: 'web' } });
+
+  function lyrics(data) {
+    const lines = [];
+    for (const row of text(data.lyric?.content).split(/\r?\n/)) {
+      const words = row.replace(/^(?:\[\d{1,4}:\d{2}(?:\.\d{1,3})?\])+/, '').trim();
+      if (!words) continue;
+      const stamps = row.match(/^(?:\[\d{1,4}:\d{2}(?:\.\d{1,3})?\])+/)?.[0] ?? '';
+      for (const stamp of stamps.matchAll(/\[(\d+):(\d{2})(?:\.(\d{1,3}))?\]/g)) {
+        const timeMs = (Number(stamp[1]) * 60 + Number(stamp[2])) * 1000 + Number((stamp[3] ?? '').padEnd(3, '0'));
+        if (timeMs <= 86400000) lines.push({ timeMs, text: words.slice(0, 4096) });
+      }
+    }
+    return lines.sort((left, right) => left.timeMs - right.timeMs).slice(0, 2000);
+  }
+
+  async function recommended(limit, host) {
+    const data = await request(host, mobile, '/luna/discover/mix', { body: { count: Math.min(50, Math.max(1, limit)) } });
+    return unique(records(data.inner_block).flatMap(block => records(block.resources)).map(playlist)).slice(0, limit);
+  }
+
+  async function findPlaylists(query, page, pageSize, host) {
+    const all = (await recommended(50, host)).filter(item => item.title.toLowerCase().includes(query.toLowerCase()));
+    const offset = (page - 1) * pageSize;
+    return { items: all.slice(offset, offset + pageSize), page, pageSize, total: all.length, hasMore: offset + pageSize < all.length };
+  }
+
+  globalThis.meloxPlugin = {
+    async search(query, page, pageSize, host) {
+      if (!query.trim()) return { items: [], page, pageSize, hasMore: false };
+      return pageFor(host, { kind: 'search', identity: JSON.stringify([query.trim(), pageSize]) }, page, pageSize, '0', async cursor => {
+        const data = await request(host, pc, '/luna/pc/search/track', {
+          query: { aid: '386088', app_name: 'luna_pc', version_name: '3.0.0', version_code: '30000000', device_platform: 'windows', q: query.trim(), cursor, search_method: 'input' },
+        });
+        const grouped = records(data.result_groups).flatMap(group => records(group.data));
+        return { items: unique((grouped.length ? grouped : records(data.tracks)).map(track)), next: data.has_more ? String(data.next_cursor ?? data.cursor ?? '') : '' };
+      });
+    },
+    async homeFeed(playlistLimit, _newSongLimit, _rankingLimit, host) {
+      return { recommendedPlaylists: await recommended(playlistLimit, host), newSongs: [], rankings: [] };
+    },
+    playlists: (page, pageSize, host) => findPlaylists('', page, pageSize, host),
+    searchPlaylists: findPlaylists,
+    async playlistDetail(id, page, pageSize, host) {
+      if (!identity(id)) fail('INVALID_ARGUMENT');
+      let summary = { id, title: '汽水音乐歌单' };
+      const tracks = await pageFor(host, { kind: 'playlist', identity: JSON.stringify([id, pageSize]) }, page, pageSize, '', async cursor => {
+        const data = await request(host, mobile, '/luna/playlist/detail', { body: { playlist_id: id, count: pageSize, ...(cursor ? { cursor } : {}) } });
+        const resolved = data.playlist && playlist(data.playlist);
+        if (resolved?.id === id) summary = resolved;
+        return { items: unique(records(data.media_resources).map(track)), next: data.has_more === false ? '' : String(data.next_cursor ?? '') };
+      });
+      return { summary, tracks };
+    },
+    async lyrics(item, host) {
+      const id = identity(item.id);
+      return { lines: id ? lyrics(await seo(host, id)) : [] };
+    },
+    async resolvePlayback(item, quality, host) {
+      const id = identity(item.id);
+      if (!id || item.availability === 'unavailable') return { type: 'unavailable' };
+      const data = await seo(host, id);
+      const player = data.track_player;
+      if (!player || player.spade_a) return { type: 'unavailable' };
+      let model;
+      try { model = typeof player.video_model === 'string' ? JSON.parse(player.video_model) : player.video_model; }
+      catch (_) { return { type: 'unavailable' }; }
+      if (!model || model.spade_a) return { type: 'unavailable' };
+      const variants = records(Object.values(model.video_list ?? {}));
+      const candidates = [];
+      for (const variant of variants) {
+        if (variant.spade_a) continue;
+        const url = [variant.main_url, variant.backup_url].find(value => typeof value === 'string' && value.length <= 4096 && /^https:\/\/audio\.douyinvod\.com\/[^\s\\#]+$/.test(value));
+        const format = text(variant.video_meta?.vtype).toLowerCase();
+        if (url && ['m4a', 'mp3', 'aac', 'flac', 'ogg', 'opus', 'wav'].includes(format)) candidates.push({ url, format, bitrate: Number(variant.video_meta?.bitrate ?? 0) });
+      }
+      candidates.sort((left, right) => left.bitrate - right.bitrate);
+      const selected = quality === 'standard' ? candidates[0] : candidates[candidates.length - 1];
+      if (!selected) return { type: 'unavailable' };
+      const durationMs = Math.round(Number(model.video_duration) * 1000);
+      const full = Number(data.seo_track?.track?.duration ?? item.durationMs);
+      if (player.is_preview === true || (durationMs > 0 && durationMs + 2000 < full)) {
+        return { type: 'preview', url: selected.url, ...(durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };
+      }
+      return { type: 'playable', url: selected.url, format: selected.format };
+    },
+  };
+})();

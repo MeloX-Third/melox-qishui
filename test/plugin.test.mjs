@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+const context = vm.createContext({});
+vm.runInContext(readFileSync(new URL('../src/index.js', import.meta.url), 'utf8'), context);
+const plugin = context.meloxPlugin;
+function host(handler) {
+  const state = new Map();
+  return {
+    storage: {get: async key => state.get(key) ?? null, set: async (key, value) => state.set(key, value)},
+    http: {request: async request => ({status: 200, body: JSON.stringify(handler(new URL(request.url)))})},
+  };
+}
+test('pagination preserves the rest of an upstream batch', async () => {
+  const mock = host(url => ({tracks: (url.searchParams.get('cursor') === '0' ? ['1', '2'] : ['3']).map(id => ({id, name: id})), has_more: true, next_cursor: 'next'}));
+  for (let page = 1; page <= 3; page++) {
+    const result = await plugin.search('song', page, 1, mock);
+    assert.equal(result.items[0].id, String(page));
+    assert.equal(result.hasMore, page < 3);
+  }
+});
+test('timestamped lyrics retain their milliseconds', async () => {
+  const result = await plugin.lyrics({id: '1'}, host(() => ({lyric: {content: '[00:01.25]Line'}})));
+  assert.equal(result.lines[0].timeMs, 1250);
+});
+test('preview streams retain their preview status and encrypted variants remain unavailable', async () => {
+  const video = {video_duration: 20, video_list: [{main_url: 'https://audio.douyinvod.com/sample.m4a', video_meta: {vtype: 'm4a'}}]};
+  const resolve = model => plugin.resolvePlayback({id: '1', durationMs: 180000}, 'standard', host(() => ({track_player: {video_model: model}})));
+  assert.equal((await resolve(video)).type, 'preview');
+  assert.equal((await resolve({...video, spade_a: 'encrypted'})).type, 'unavailable');
+});

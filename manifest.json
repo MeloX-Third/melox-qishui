@@ -1,0 +1,9 @@
+{
+  "id": "org.melox.qishui",
+  "name": "汽水音乐",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "entry": "index.js",
+  "capabilities": ["search", "homeFeed", "playlists", "lyrics", "playback"],
+  "networkDomains": ["api.qishui.com", "beta-luna.douyin.com", "audio.douyinvod.com"]
+}
