@@ -45,3 +45,19 @@ test('search retains native resource IDs and advertised audio quality', async ()
   assert.equal(track.bestQuality, 'high');
   assert.equal(track.availability, 'unknown');
 });
+
+
+test('interleaved searches keep separate continuation cursors', async () => {
+  const mock = host(url => {
+    const query = url.searchParams.get('q');
+    const cursor = url.searchParams.get('cursor');
+    if (cursor === '0') return { tracks: [{id: '1', name: query}], has_more: true, next_cursor: `next-${query}` };
+    assert.equal(cursor, `next-${query}`);
+    return { tracks: [{id: '2', name: query}] };
+  });
+  await plugin.search('alpha', 1, 10, mock);
+  await plugin.search('beta', 1, 10, mock);
+  assert.equal((await plugin.search('alpha', 2, 10, mock)).items[0].title, 'alpha');
+  assert.equal((await plugin.search('beta', 2, 10, mock)).items[0].title, 'beta');
+  await assert.rejects(plugin.search('gamma', 2, 10, mock), { code: 'NOT_FOUND' });
+});

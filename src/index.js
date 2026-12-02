@@ -65,12 +65,16 @@
 
   const unique = list => [...new Map(list.filter(Boolean).map(item => [item.id, item])).values()];
   async function pageFor(host, key, page, pageSize, initialCursor, fetchPage) {
-    // Keep cursor state scoped to one query and page size per operation.
-    let state;
-    try { state = JSON.parse(await host.storage.get(key.kind) ?? 'null'); } catch (_) { state = null; }
-    if (page === 1 || state?.identity !== key.identity) state = { identity: key.identity, pages: { 1: { cursor: initialCursor, offset: 0 } } };
-    const entry = state.pages[page];
-    if (!entry) return { items: [], page, pageSize, hasMore: false };
+    const storageKey = `${key.kind}-cursors`;
+    let states;
+    try { states = JSON.parse(await host.storage.get(storageKey) ?? '[]'); } catch (_) { states = []; }
+    if (!Array.isArray(states)) states = [];
+    const previous = states.find(state => state?.identity === key.identity);
+    const state = page === 1
+      ? { identity: key.identity, pages: { 1: { cursor: initialCursor, offset: 0 } } }
+      : previous;
+    const entry = state?.pages?.[page];
+    if (!entry) fail('NOT_FOUND');
     const result = await fetchPage(entry.cursor);
     const items = result.items.slice(entry.offset, entry.offset + pageSize);
     const remaining = entry.offset + pageSize < result.items.length;
@@ -81,7 +85,16 @@
         : { cursor: result.next, offset: 0 };
     } else delete state.pages[page + 1];
     for (const position of Object.keys(state.pages)) if (Number(position) < page - 10) delete state.pages[position];
-    await host.storage.set(key.kind, JSON.stringify(state));
+    states = [state, ...states.filter(other => other?.identity !== key.identity).slice(0, 2)];
+    // Bound each storage value to less than 16 KiB even for multibyte cursors.
+    while (states.length > 1 && JSON.stringify(states).length > 5000) states.pop();
+    for (const position of Object.keys(state.pages)) {
+      if (JSON.stringify(states).length <= 5000) break;
+      if (Number(position) !== page + 1) delete state.pages[position];
+    }
+    const stored = JSON.stringify(states);
+    if (stored.length > 5000) fail('UNSUPPORTED_OPERATION');
+    await host.storage.set(storageKey, stored);
     return { items, page, pageSize, hasMore };
   }
 
