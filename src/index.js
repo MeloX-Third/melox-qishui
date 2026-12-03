@@ -102,16 +102,31 @@
 
   function lyrics(data) {
     const lines = [];
-    for (const row of text(data.lyric?.content).split(/\r?\n/)) {
-      const words = row.replace(/^(?:\[\d{1,4}:\d{2}(?:\.\d{1,3})?\])+/, '').trim();
+    const rows = text(data.lyric?.content).split(/\r?\n/);
+    for (const row of rows) {
+      const stamps = [...row.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g)];
+      if (!stamps.length) continue;
+      const last = stamps[stamps.length - 1];
+      const words = row.slice(last.index + last[0].length).trim();
       if (!words) continue;
-      const stamps = row.match(/^(?:\[\d{1,4}:\d{2}(?:\.\d{1,3})?\])+/)?.[0] ?? '';
-      for (const stamp of stamps.matchAll(/\[(\d+):(\d{2})(?:\.(\d{1,3}))?\]/g)) {
-        const timeMs = (Number(stamp[1]) * 60 + Number(stamp[2])) * 1000 + Number((stamp[3] ?? '').padEnd(3, '0'));
+      for (const stamp of stamps) {
+        const timeMs = Math.trunc((Number(stamp[1]) * 60 + Number(stamp[2].replace(':', '.'))) * 1000);
         if (timeMs <= 86400000) lines.push({ timeMs, text: words.slice(0, 4096) });
       }
     }
-    return lines.sort((left, right) => left.timeMs - right.timeMs).slice(0, 2000);
+    if (lines.length) {
+      lines.sort((left, right) => left.timeMs - right.timeMs);
+      return { lines: lines.slice(0, 2000).map((line, index) => ({
+        ...line,
+        durationMs: lines[index + 1] ? Math.max(100, lines[index + 1].timeMs - line.timeMs)
+          : Math.min(8000, Math.max(2000, line.text.length * 320)),
+      })) };
+    }
+    return {
+      lines: rows.map(row => row.trim()).filter(row => row && !row.startsWith('[') && !row.startsWith('<'))
+        .slice(0, 2000).map(row => ({ timeMs: 0, text: row.slice(0, 4096) })),
+      isUnsynchronized: true,
+    };
   }
 
   async function recommended(limit, host) {
@@ -154,7 +169,7 @@
     },
     async lyrics(item, host) {
       const id = identity(item.id);
-      return { lines: id ? lyrics(await seo(host, id)) : [] };
+      return id ? lyrics(await seo(host, id)) : { lines: [] };
     },
     async resolvePlayback(item, quality, host) {
       const id = identity(item.id);

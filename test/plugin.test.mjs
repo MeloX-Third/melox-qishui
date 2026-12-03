@@ -61,3 +61,15 @@ test('interleaved searches keep separate continuation cursors', async () => {
   assert.equal((await plugin.search('beta', 2, 10, mock)).items[0].title, 'beta');
   await assert.rejects(plugin.search('gamma', 2, 10, mock), { code: 'NOT_FOUND' });
 });
+
+test('lyrics preserve multiple legacy timestamps and plain text fallback', async () => {
+  const lyric = content => plugin.lyrics({id: '1'}, host(() => ({lyric: {content}})));
+  const timed = await lyric('[ar:Artist]\n  [00:01:25][00:03.50]Line');
+  assert.equal(timed.lines.length, 2);
+  assert.equal(timed.lines[0].timeMs, 1250);
+  assert.equal(timed.lines[0].durationMs, 2250);
+  assert.equal(timed.lines[1].timeMs, 3500);
+  const plain = await lyric('[ar:Artist]\n First line\nSecond line');
+  assert.equal(plain.isUnsynchronized, true);
+  assert.deepEqual(Array.from(plain.lines, line => [line.timeMs, line.text]), [[0, 'First line'], [0, 'Second line']]);
+});
