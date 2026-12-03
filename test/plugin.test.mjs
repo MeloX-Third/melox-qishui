@@ -73,3 +73,17 @@ test('lyrics preserve multiple legacy timestamps and plain text fallback', async
   assert.equal(plain.isUnsynchronized, true);
   assert.deepEqual(Array.from(plain.lines, line => [line.timeMs, line.text]), [[0, 'First line'], [0, 'Second line']]);
 });
+
+test('public full playback retains selected bitrate and signed URL expiry', async () => {
+  const model = {video_duration: 180, video_list: [128000, 320000].map(bitrate => ({
+    main_url: `https://audio.douyinvod.com/${bitrate}.m4a`, video_meta: {vtype: 'm4a', bitrate},
+  }))};
+  const resolve = quality => plugin.resolvePlayback({id: '1', durationMs: 180000}, quality,
+    host(() => ({track_player: {video_model: model, expire_at: 1793000000}})));
+  const standard = await resolve('standard');
+  const high = await resolve('lossless');
+  assert.equal(standard.bitrate, 128000);
+  assert.equal(high.bitrate, 320000);
+  assert.equal(high.actualQuality, 'high');
+  assert.equal(high.expiresAtEpochMs, 1793000000000);
+});

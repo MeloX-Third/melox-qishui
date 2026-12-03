@@ -197,7 +197,16 @@
       if (player.is_preview === true || (durationMs > 0 && durationMs + 2000 < full)) {
         return { type: 'preview', url: selected.url, ...(durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };
       }
-      return { type: 'playable', url: selected.url, format: selected.format };
+      const bitrate = Number.isSafeInteger(selected.bitrate) && selected.bitrate > 0 && selected.bitrate <= 2147483647
+        ? selected.bitrate : undefined;
+      const expiry = Number(player.expire_at ?? model.url_expire);
+      const expiresAtEpochMs = expiry < 10000000000 ? expiry * 1000 : expiry;
+      return {
+        type: 'playable', url: selected.url, format: selected.format,
+        actualQuality: (bitrate ?? 0) >= 256000 ? 'high' : 'standard',
+        ...(bitrate ? { bitrate } : {}),
+        ...(Number.isSafeInteger(expiresAtEpochMs) && expiresAtEpochMs > 0 ? { expiresAtEpochMs } : {}),
+      };
     },
   };
 })();
