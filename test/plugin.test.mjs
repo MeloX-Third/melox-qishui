@@ -87,3 +87,23 @@ test('public full playback retains selected bitrate and signed URL expiry', asyn
   assert.equal(high.actualQuality, 'high');
   assert.equal(high.expiresAtEpochMs, 1793000000000);
 });
+
+test('account and private playlist calls are scoped to the PC origin; catalog stays anonymous', async () => {
+  const mock = host(() => ({}));
+  assert.equal((await plugin.authenticationStatus(mock)).type, 'signedOut');
+  mock.account = {id: 'opaque'};
+  mock.http.request = async request => {
+    const url = new URL(request.url);
+    assert.equal(url.origin, 'https://api.qishui.com');
+    assert.equal(request.headers.Cookie, undefined);
+    assert.equal(request.credential, url.pathname.startsWith('/luna/pc/me') ? 'active' : undefined);
+    return {status: 200, body: JSON.stringify({my_info: {id: '7', nickname: 'user'}, playlists: [
+      {id: '1', title: 'First'}, {id: '2', title: 'Second'},
+    ]})};
+  };
+  assert.equal((await plugin.authenticationStatus(mock)).account.id, '7');
+  assert.equal((await plugin.userPlaylists(2, 1, mock)).items[0].id, '2');
+  await plugin.search('Song', 1, 20, mock);
+  mock.http.request = async () => ({status: 401, body: ''});
+  assert.equal((await plugin.authenticationStatus(mock)).type, 'expired');
+});

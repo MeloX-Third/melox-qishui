@@ -1,1 +1,10 @@
-{"name":"melox-qishui","version":"0.1.3","private":true,"license":"GPL-3.0-only","scripts":{"test":"node --test","build":"node build.mjs"}}
+{
+  "name": "melox-qishui",
+  "version": "0.2.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "node --test",
+    "build": "node build.mjs"
+  }
+}

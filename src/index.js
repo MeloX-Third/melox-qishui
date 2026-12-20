@@ -10,9 +10,11 @@
   };
   const fail = code => { throw { code }; };
 
-  async function request(host, origin, path, { query = {}, body } = {}) {
+  async function request(host, origin, path, { query = {}, body, privateRead = false } = {}) {
+    if (privateRead && (!host.account || origin !== pc || !['/luna/pc/me', '/luna/pc/me/playlist'].includes(path))) fail('LOGIN_REQUIRED');
     const parameters = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
     const response = await host.http.request({
+      ...(privateRead ? {credential: 'active'} : {}),
       url: origin + path + (parameters ? `?${parameters}` : ''),
       headers: { Accept: 'application/json' },
       ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
@@ -140,7 +142,211 @@
     return { items: all.slice(offset, offset + pageSize), page, pageSize, total: all.length, hasMore: offset + pageSize < all.length };
   }
 
+  function carLibrary(host) {
+    if (!host.nativeCatalog?.library) fail('UNSUPPORTED_OPERATION');
+    return host.nativeCatalog.library();
+  }
+
+  async function accountSummary(host) {
+    if (host.account?.id === 'qishui-car') return carLibrary(host);
+    if (!host.account) return null;
+    const data = await request(host, pc, '/luna/pc/me', {query: {aid: '386088'}, privateRead: true});
+    const profile = data.my_info ?? data.user ?? data;
+    const id = identity(profile.id);
+    if (!id) fail('LOGIN_REQUIRED');
+    return {id, displayName: text(profile.nickname).slice(0, 120) || '汽水音乐用户',
+      subtitle: profile.is_vip === true ? '汽水音乐 VIP' : '汽水音乐'};
+  }
+
+  const qrTitle='汽水音乐 PC 扫码登录',qrCookie='sessionid',qrHeaders={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36'};
+  const qrUrl=/^https:\/\/(?:[a-z0-9-]+\.)*(?:qishui|douyin)\.com\/[^\s\\]*[?&]token=[^\s\\]+$/i;
+  const qrParams='passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1&aid=386088';
+  const qrForm='need_logo=false&need_short_url=false&is_new_login=1&next=https%3A%2F%2Fapi.qishui.com';
+  async function qrStart(host) {
+    const iid='27960026095955';
+    const root=await qrRequest(host,pc+'/passport/web/get_qrcode/?'+qrParams+'&iid='+iid+'&'+qrForm);
+    const data=root.data??root;
+    return {iid,key:data.token,url:data.qrcode_index_url};
+  }
+  async function qrPoll(host,state) {
+    const root=await qrRequest(host,pc+'/passport/web/check_qrconnect/?'+qrParams+'&iid='+encodeURIComponent(state.iid),
+      qrForm+'&is_frontier=true&token='+encodeURIComponent(state.key));
+    const data=root.data??root;
+    const code=Number(data.error_code??root.error_code??0);
+    if(code===2046) return 'blocked';
+    if(code===2) return 'expired';
+    if(await host.auth.loginReady()) return 'confirmed';
+    if(root.rateLimited||code===7) return 'limited';
+    if(code!==0) return 'error';
+    const status=String(data.status??'').toLowerCase();
+    if(['expired','expire','timeout','cancelled','canceled','refused'].includes(status)) return 'expired';
+    if(['3','confirmed','success'].includes(status)||data.logged_in===true) {
+      if(!/^https:\/\/api\.qishui\.com\/[^\s\\]+$/.test(data.redirect_url)) return 'error';
+      await host.http.request({url:data.redirect_url,jar:'login',headers:qrHeaders});
+      return await host.auth.loginReady()?'confirmed':'error';
+    }
+    return ['2','scanned','scaned'].includes(status)?'scanned':'waiting';
+  }
+  // The challenge dies with the runtime. Only a user click can start or commit a login.
+  async function qrState(host) {
+    if (!host.auth?.pendingLogin) return null;
+    const state=JSON.parse(await host.auth.pendingLogin() || 'null');
+    return state && state.until>Date.now() && state.until<=Date.now()+300000 ? state : null;
+  }
+  async function qrPage(host) {
+    const state=await qrState(host);
+    const controls=[];
+    const page={template:'connection',title:qrTitle,controls};
+    if(!host.auth?.pendingLogin) {
+      controls.push({type:'status',id:'upgrade',label:'扫码登录',value:'请更新宿主后再使用扫码登录'});
+    } else if(!state) {
+      controls.push({type:'button',id:'begin',label:host.account?'扫码添加另一个账号':'生成登录二维码'});
+    } else {
+      if(state.confirmed) controls.push({type:'button',id:'confirm',label:'保存并切换至已确认的插件账号'});
+      else {
+        controls.push({type:'qr',id:'scan',label:state.scanned?'请在手机上确认':'请使用官方客户端扫码',value:state.url});
+        page.pollIntervalMs=3000;page.pollControl='poll';
+      }
+      controls.push({type:'button',id:'cancel',label:'取消本次登录'});
+    }
+    return page;
+  }
+  async function qrAction(control,host) {
+    const auth=host.auth;
+    if(!auth?.pendingLogin || !auth.loginReady) fail('UNSUPPORTED_OPERATION');
+    if(control==='cancel') {await auth.clearJar();return {refresh:true};}
+    if(control==='begin') {
+      await auth.clearJar();
+      const data=await qrStart(host);
+      if(typeof data.key!=='string'||!data.key||data.key.length>1024||typeof data.url!=='string'||data.url.length>512||!qrUrl.test(data.url)) fail('PLUGIN_ERROR');
+      await auth.setPendingLogin(JSON.stringify({...data,until:Date.now()+180000}));
+      return {refresh:true};
+    }
+    const state=await qrState(host);
+    if(!state) {await auth.clearJar();return {message:'二维码已过期',refresh:true};}
+    if(control==='confirm' && state.confirmed && await auth.loginReady()) {
+      await auth.commitSession({displayName:qrTitle,jarFields:{token:qrCookie}});
+      return {message:'已添加插件账号',refresh:true};
+    }
+    if(control!=='poll'||state.confirmed) fail('INVALID_ARGUMENT');
+    let result;
+    try {result=await qrPoll(host,state);} catch (_) {result='error';}
+    if(result==='waiting') return {refresh:false};
+    if(result==='scanned'||result==='confirmed' && await auth.loginReady()) {
+      if(result==='scanned'&&state.scanned) return {refresh:false};
+      await auth.setPendingLogin(JSON.stringify({...state,scanned:true,confirmed:result==='confirmed'}));
+      return {refresh:true};
+    }
+    await auth.clearJar();
+    return {message:({expired:'二维码已过期',blocked:'请在官方客户端完成验证',limited:'请求受限，请稍后再试'})[result]||'登录未确认，请重新扫码',refresh:true};
+  }
+  async function qrRequest(host,url,body) {
+    const result=await host.http.request({url,jar:'login',headers:{Accept:'application/json',...qrHeaders,
+      ...(body?{'Content-Type':'application/x-www-form-urlencoded'}:{})},...(body?{method:'POST',body}:{})});
+    if(result.status===429) return {rateLimited:true};
+    if(result.status!==200) fail('NETWORK_REQUEST_FAILED');
+    return JSON.parse(result.body);
+  }
   globalThis.meloxPlugin = {
+    async mediaOrder(requested,options) {
+      if(!Array.isArray(options)||!options.length||options.length>128) throw {code:'INVALID_ARGUMENT'};
+      const rank = t => ['standard','high','lossless','hiResolution','immersive','master'].indexOf(t);
+      const preference = row => rank(row.tier)<=rank(requested)?rank(row.tier):-rank(row.tier)-1;
+      const compare = (a,b) => a.priority-b.priority || preference(b)-preference(a) || b.bitrate-a.bitrate;
+      return {keys:options.slice().sort(compare).map(o=>o.key)};
+    },
+    async uiPage(req,host) {
+      if(req.entry==='login') return {template:'connection',title:'汽水音乐车机登录',controls:[
+        {id:'car',type:'nativeSignIn',label:'使用汽水音乐扫码',value:'qishuiCar'},
+      ]};
+      if(req.entry==='pc-login') return qrPage(host);
+      fail('INVALID_ARGUMENT');
+    },
+    async uiAction(req,host) {if(req.entry!=='pc-login') fail('INVALID_ARGUMENT');return qrAction(req.control,host);},
+    async sessionTracks(rows) {
+      const items=rows.map(row=>{
+        const t=row.track_entity??row.entity??row,base=t.base_info??t;
+        const value=track({id:base.id??t.id,name:base.name??t.name,duration_ms:base.duration_ms??t.duration_ms,
+          artists:t.related_info?.artist_links,album:t.related_info?.album_link});
+        if(!value) fail('PLUGIN_ERROR');
+        const tiers=Object.keys(t.commerce_info?.quality_map??{}).map(k=>k.toLowerCase());
+        const quality=[['hiResolution',['hires','hi_res']],['lossless',['lossless']],['high',['higher','highest','high']],['standard',['medium','standard']]]
+          .find(([,keys])=>keys.some(k=>tiers.includes(k)));
+        return {...value,...(quality?{bestQuality:quality[0]}:{})};
+      });
+      return {items};
+    },
+    async sessionPlaylists(rows) {
+      return {items:rows.map(row=>{
+        const p=row.playlist??row,b=p.base_info??p;
+        const item=playlist({id:b.id??p.id,title:b.title??b.name,count_tracks:p.resource_cnt?.track_cnt??p.count_tracks});
+        if(!item) fail('PLUGIN_ERROR');
+        const creatorId=text(b.owner_id??p.owner_id),description=text(b.desc??p.description).slice(0,4096);
+        return {...item,isEditable:false,...(creatorId?{creatorId}:{}),...(description?{description}:{}),
+          ...(Number.isInteger(b.type)&&b.type>=0?{collectionType:b.type}:{})};
+      })};
+    },
+    async sessionLyrics(raw) {
+      if(typeof raw!=='string'||raw.length>24000) fail('INVALID_ARGUMENT');
+      if(/\[\d{1,2}:\d{2}(\.\d{1,3})?\]/.test(raw)) return {lrc:raw};
+      const output=[];
+      const emit=(time,word)=>{
+        const cs=Math.floor(time/10), pad=v=>String(v).padStart(2,'0');
+        output.push(`[${pad(Math.floor(cs/6000))}:${pad(Math.floor(cs/100)%60)}.${pad(cs%100)}]${word}`);
+      };
+      for(const line of raw.split(/\r?\n/)) {
+        const match=/\[(\d+),(\d+)\](.*)/.exec(line);
+        if(!match) continue;
+        const start=Number(match[1]);
+        if(!Number.isSafeInteger(start)||start>86400000) continue;
+        let text='', from=0, end=0;
+        for(const word of match[3].matchAll(/<(\d+),(\d+),\d+>([^<]*)/g)) {
+          const time=start+Number(word[1]), duration=Number(word[2]);
+          if(!Number.isSafeInteger(time)||time>86400000||!Number.isSafeInteger(duration)||duration>600000) continue;
+          if(text&&time-end>1200) {emit(from,text);text='';}
+          if(!text) from=time;
+          text+=word[3];end=time+duration;
+        }
+        if(text) emit(from,text);
+      }
+      const lrc=output.join('\n');
+      if(lrc.length>24000) fail('INVALID_ARGUMENT');
+      return {lrc};
+    },
+    async sessionFavorite(id,favorite) {
+      if(!identity(id)||typeof favorite!=='boolean') fail('INVALID_ARGUMENT');
+      const payload={media:[{id,type:'track'}],...(favorite?{scene:'',collect_action:1}:{})};
+      return {id,favorite,operation:favorite?'collect':'cancelCollect',payload:JSON.stringify(payload)};
+    },
+    accountSummary,
+    async authenticationStatus(host) {
+      if (host.account?.id === 'qishui-car') return carLibrary(host);
+      if (!host.account) return {type: 'signedOut'};
+      try { return {type: 'signedIn', account: await accountSummary(host)}; }
+      catch (error) {
+        if (error?.code === 'LOGIN_REQUIRED') return {type: 'expired', accountId: host.account.id};
+        throw error;
+      }
+    },
+    async userPlaylists(page, pageSize, host) {
+      if (host.account?.id === 'qishui-car') return carLibrary(host);
+      if (!host.account) fail('LOGIN_REQUIRED');
+      const data = await request(host, pc, '/luna/pc/me/playlist', {
+        query: {aid: '386088', iid: '27960026095955', version_code: '30020100'}, privateRead: true,
+      });
+      if (!Array.isArray(data.playlists)) fail('NETWORK_REQUEST_FAILED');
+      const all = unique(records(data.playlists).map(playlist));
+      const start = (page - 1) * pageSize;
+      return {items: all.slice(start, start + pageSize), page, pageSize, total: all.length, hasMore: start + pageSize < all.length};
+    },
+    async savedAlbums() { fail('UNSUPPORTED_OPERATION'); },
+    async followedArtists() { fail('UNSUPPORTED_OPERATION'); },
+    async resolveDownload(item, quality, host) {
+      if (item?.availability === 'previewOnly' || item?.availability === 'unavailable') return { type: 'unavailable' };
+      const result = await globalThis.meloxPlugin.resolvePlayback(item, quality, host);
+      if (result.type === 'preview') return { type: 'unavailable', reason: '试听片段不能作为完整曲目保存' };
+      return result;
+    },
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, hasMore: false };
       return pageFor(host, { kind: 'search', identity: JSON.stringify([query.trim(), pageSize]) }, page, pageSize, '0', async cursor => {
@@ -157,13 +363,14 @@
     playlists: (page, pageSize, host) => findPlaylists('', page, pageSize, host),
     searchPlaylists: findPlaylists,
     async playlistDetail(id, page, pageSize, host) {
+      if (host.account?.id === 'qishui-car') return carLibrary(host);
       if (!identity(id)) fail('INVALID_ARGUMENT');
       let summary = { id, title: '汽水音乐歌单' };
       const tracks = await pageFor(host, { kind: 'playlist', identity: JSON.stringify([id, pageSize]) }, page, pageSize, '', async cursor => {
         const data = await request(host, mobile, '/luna/playlist/detail', { body: { playlist_id: id, count: pageSize, ...(cursor ? { cursor } : {}) } });
         const resolved = data.playlist && playlist(data.playlist);
         if (resolved?.id === id) summary = resolved;
-        return { items: unique(records(data.media_resources).map(track)), next: data.has_more === false ? '' : String(data.next_cursor ?? '') };
+        return { items: records(data.media_resources).map(track).filter(Boolean), next: data.has_more === false ? '' : String(data.next_cursor ?? '') };
       });
       return { summary, tracks };
     },
@@ -174,6 +381,7 @@
     async resolvePlayback(item, quality, host) {
       const id = identity(item.id);
       if (!id || item.availability === 'unavailable') return { type: 'unavailable' };
+      if(host.account?.id==='qishui-car') return item.availability==='previewOnly'?{type:'unavailable'}:{type:'nativeAccountMedia',id};
       const data = await seo(host, id);
       const player = data.track_player;
       if (!player || player.spade_a) return { type: 'unavailable' };
@@ -190,11 +398,13 @@
         if (url && ['m4a', 'mp3', 'aac', 'flac', 'ogg', 'opus', 'wav'].includes(format)) candidates.push({ url, format, bitrate: Number(variant.video_meta?.bitrate ?? 0) });
       }
       candidates.sort((left, right) => left.bitrate - right.bitrate);
-      const selected = quality === 'standard' ? candidates[0] : candidates[candidates.length - 1];
+      const selected = quality === 'standard' ? candidates[0] : quality === 'high'
+        ? candidates.filter(candidate => candidate.bitrate > 0 && candidate.bitrate <= 320000).pop() ?? candidates[0]
+        : candidates[candidates.length - 1];
       if (!selected) return { type: 'unavailable' };
       const durationMs = Math.round(Number(model.video_duration) * 1000);
       const full = Number(data.seo_track?.track?.duration ?? item.durationMs);
-      if (player.is_preview === true || (durationMs > 0 && durationMs + 2000 < full)) {
+      if (item.availability === 'previewOnly' || player.is_preview === true || player.is_preview === 1 || (durationMs > 0 && durationMs + 2000 < full)) {
         return { type: 'preview', url: selected.url, ...(durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };
       }
       const bitrate = Number.isSafeInteger(selected.bitrate) && selected.bitrate > 0 && selected.bitrate <= 2147483647
@@ -203,7 +413,7 @@
       const expiresAtEpochMs = expiry < 10000000000 ? expiry * 1000 : expiry;
       return {
         type: 'playable', url: selected.url, format: selected.format,
-        actualQuality: (bitrate ?? 0) >= 256000 ? 'high' : 'standard',
+        actualQuality: selected.format === 'flac' ? 'lossless' : (bitrate ?? 0) >= 256000 ? 'high' : 'standard',
         ...(bitrate ? { bitrate } : {}),
         ...(Number.isSafeInteger(expiresAtEpochMs) && expiresAtEpochMs > 0 ? { expiresAtEpochMs } : {}),
       };
