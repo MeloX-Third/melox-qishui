@@ -8,7 +8,7 @@ test('car projection preserves order, repeated IDs, owner and tier without host 
   const tracks=await plugin.sessionTracks([row,{track_entity:row}]);
   assert.equal(tracks.items.length,2);assert.equal(tracks.items[1].id,'19');assert.equal(tracks.items[0].bestQuality,'hiResolution');
   const {items:[pl]}=await plugin.sessionPlaylists([{base_info:{id:'23',owner_id:'99',title:'Test',type:1}}]);
-  assert.equal(pl.creatorId,'99');assert.equal(pl.collectionType,1);assert.equal(pl.isEditable,false);
+  assert.equal(pl.creatorId,undefined);assert.equal(pl.collectionType,1);assert.equal(pl.isEditable,false);
 });
 test('car collect and cancel are distinct single-track operations',async()=>{
   for (const value of [true,false]) {

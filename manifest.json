@@ -15,12 +15,14 @@
     "authentication",
     "sessionAdapter",
     "userLibrary",
+    "favorites",
     "ui"
   ],
   "networkDomains": [
     "api.qishui.com",
     "beta-luna.douyin.com",
-    "audio.douyinvod.com"
+    "audio.douyinvod.com",
+    "p3.douyinpic.com"
   ],
   "authentication": {
     "type": "apiToken",

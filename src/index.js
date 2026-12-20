@@ -65,6 +65,12 @@
     return { id, title: title.slice(0, 1024), ...(Number.isInteger(count) && count >= 0 && count <= 2147483647 ? { trackCount: count } : {}) };
   }
 
+  function carQuality(keys) {
+    const tiers = keys.map(key => key.toLowerCase());
+    return [['hiResolution',['hires','hi_res']],['lossless',['lossless']],['high',['higher','highest','high']],['standard',['medium','standard']]]
+      .find(([, aliases]) => aliases.some(alias => tiers.includes(alias)))?.[0];
+  }
+
   const unique = list => [...new Map(list.filter(Boolean).map(item => [item.id, item])).values()];
   async function pageFor(host, key, page, pageSize, initialCursor, fetchPage) {
     const storageKey = `${key.kind}-cursors`;
@@ -129,6 +135,34 @@
         .slice(0, 2000).map(row => ({ timeMs: 0, text: row.slice(0, 4096) })),
       isUnsynchronized: true,
     };
+  }
+
+  function carLyrics(raw) {
+    if(typeof raw!=='string'||raw.length>24000) fail('INVALID_ARGUMENT');
+    if(/\[\d{1,2}:\d{2}(\.\d{1,3})?\]/.test(raw)) return {lrc:raw};
+    const output=[];
+    const emit=(time,word)=>{
+      const cs=Math.floor(time/10), pad=v=>String(v).padStart(2,'0');
+      output.push(`[${pad(Math.floor(cs/6000))}:${pad(Math.floor(cs/100)%60)}.${pad(cs%100)}]${word}`);
+    };
+    for(const line of raw.split(/\r?\n/)) {
+      const match=/\[(\d+),(\d+)\](.*)/.exec(line);
+      if(!match) continue;
+      const start=Number(match[1]);
+      if(!Number.isSafeInteger(start)||start>86400000) continue;
+      let text='', from=0, end=0;
+      for(const word of match[3].matchAll(/<(\d+),(\d+),\d+>([^<]*)/g)) {
+        const time=start+Number(word[1]), duration=Number(word[2]);
+        if(!Number.isSafeInteger(time)||time>86400000||!Number.isSafeInteger(duration)||duration>600000) continue;
+        if(text&&time-end>1200) {emit(from,text);text='';}
+        if(!text) from=time;
+        text+=word[3];end=time+duration;
+      }
+      if(text) emit(from,text);
+    }
+    const lrc=output.join('\n');
+    if(lrc.length>24000) fail('INVALID_ARGUMENT');
+    return {lrc};
   }
 
   async function recommended(limit, host) {
@@ -269,10 +303,8 @@
         const value=track({id:base.id??t.id,name:base.name??t.name,duration_ms:base.duration_ms??t.duration_ms,
           artists:t.related_info?.artist_links,album:t.related_info?.album_link});
         if(!value) fail('PLUGIN_ERROR');
-        const tiers=Object.keys(t.commerce_info?.quality_map??{}).map(k=>k.toLowerCase());
-        const quality=[['hiResolution',['hires','hi_res']],['lossless',['lossless']],['high',['higher','highest','high']],['standard',['medium','standard']]]
-          .find(([,keys])=>keys.some(k=>tiers.includes(k)));
-        return {...value,...(quality?{bestQuality:quality[0]}:{})};
+        const quality=carQuality(Object.keys(t.commerce_info?.quality_map??{}));
+        return {...value,...(quality?{bestQuality:quality}:{})};
       });
       return {items};
     },
@@ -281,42 +313,27 @@
         const p=row.playlist??row,b=p.base_info??p;
         const item=playlist({id:b.id??p.id,title:b.title??b.name,count_tracks:p.resource_cnt?.track_cnt??p.count_tracks});
         if(!item) fail('PLUGIN_ERROR');
-        const creatorId=text(b.owner_id??p.owner_id),description=text(b.desc??p.description).slice(0,4096);
-        return {...item,isEditable:false,...(creatorId?{creatorId}:{}),...(description?{description}:{}),
+        const description=text(b.desc??p.description).slice(0,4096);
+        return {...item,isEditable:false,...(description?{description}:{}),
           ...(Number.isInteger(b.type)&&b.type>=0?{collectionType:b.type}:{})};
       })};
     },
-    async sessionLyrics(raw) {
-      if(typeof raw!=='string'||raw.length>24000) fail('INVALID_ARGUMENT');
-      if(/\[\d{1,2}:\d{2}(\.\d{1,3})?\]/.test(raw)) return {lrc:raw};
-      const output=[];
-      const emit=(time,word)=>{
-        const cs=Math.floor(time/10), pad=v=>String(v).padStart(2,'0');
-        output.push(`[${pad(Math.floor(cs/6000))}:${pad(Math.floor(cs/100)%60)}.${pad(cs%100)}]${word}`);
-      };
-      for(const line of raw.split(/\r?\n/)) {
-        const match=/\[(\d+),(\d+)\](.*)/.exec(line);
-        if(!match) continue;
-        const start=Number(match[1]);
-        if(!Number.isSafeInteger(start)||start>86400000) continue;
-        let text='', from=0, end=0;
-        for(const word of match[3].matchAll(/<(\d+),(\d+),\d+>([^<]*)/g)) {
-          const time=start+Number(word[1]), duration=Number(word[2]);
-          if(!Number.isSafeInteger(time)||time>86400000||!Number.isSafeInteger(duration)||duration>600000) continue;
-          if(text&&time-end>1200) {emit(from,text);text='';}
-          if(!text) from=time;
-          text+=word[3];end=time+duration;
-        }
-        if(text) emit(from,text);
-      }
-      const lrc=output.join('\n');
-      if(lrc.length>24000) fail('INVALID_ARGUMENT');
-      return {lrc};
-    },
+    async sessionLyrics(raw) { return carLyrics(raw); },
     async sessionFavorite(id,favorite) {
       if(!identity(id)||typeof favorite!=='boolean') fail('INVALID_ARGUMENT');
       const payload={media:[{id,type:'track'}],...(favorite?{scene:'',collect_action:1}:{})};
       return {id,favorite,operation:favorite?'collect':'cancelCollect',payload:JSON.stringify(payload)};
+    },
+    async isFavorite(track, host) {
+      if (host.account?.id !== 'qishui-car') fail('LOGIN_REQUIRED');
+      if (typeof track?.id !== 'string' || !identity(track.id)) fail('INVALID_ARGUMENT');
+      return carLibrary(host);
+    },
+    async setFavorite(track, favorite, host) {
+      if (host.account?.id !== 'qishui-car') fail('LOGIN_REQUIRED');
+      if (typeof track?.id !== 'string' || !identity(track.id) || typeof favorite !== 'boolean') fail('INVALID_ARGUMENT');
+      if (!host.nativeCatalog?.favorite) fail('UNSUPPORTED_OPERATION');
+      await host.nativeCatalog.favorite({id: track.id, favorite});
     },
     accountSummary,
     async authenticationStatus(host) {
@@ -349,6 +366,18 @@
     },
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, hasMore: false };
+      if (host.nativeCatalog?.qishuiSearch) {
+        const result = await host.nativeCatalog.qishuiSearch();
+        if (!Array.isArray(result?.rows) || typeof result.hasMore !== 'boolean' || result.rows.length > pageSize) fail('PLUGIN_ERROR');
+        const items = result.rows.map(row => {
+          const value = track(row);
+          if (!value || typeof row.id !== 'string' || !Array.isArray(row.qualityKeys)) fail('PLUGIN_ERROR');
+          const bestQuality = carQuality(row.qualityKeys);
+          const artworkUrl = row.artworkUrl;
+          return {...value, ...(bestQuality ? {bestQuality} : {}), ...(artworkUrl ? {artworkUrl} : {})};
+        });
+        return {items, page, pageSize, hasMore: result.hasMore};
+      }
       return pageFor(host, { kind: 'search', identity: JSON.stringify([query.trim(), pageSize]) }, page, pageSize, '0', async cursor => {
         const data = await request(host, pc, '/luna/pc/search/track', {
           query: { aid: '386088', app_name: 'luna_pc', version_name: '3.0.0', version_code: '30000000', device_platform: 'windows', q: query.trim(), cursor, search_method: 'input' },
@@ -376,7 +405,17 @@
     },
     async lyrics(item, host) {
       const id = identity(item.id);
-      return id ? lyrics(await seo(host, id)) : { lines: [] };
+      if (!id) return { lines: [] };
+      if (host.nativeCatalog?.qishuiLyrics) {
+        let raw;
+        try { raw = await host.nativeCatalog.qishuiLyrics(); }
+        catch (error) { if (error?.code !== 'NETWORK_REQUEST_FAILED') throw error; }
+        if (raw) {
+          const parsed = lyrics({lyric:{content:carLyrics(raw).lrc}});
+          if (parsed.lines.length) return parsed;
+        }
+      }
+      return lyrics(await seo(host, id));
     },
     async resolvePlayback(item, quality, host) {
       const id = identity(item.id);
