@@ -165,9 +165,44 @@
     return {lrc};
   }
 
-  async function recommended(limit, host) {
+  function utf8Bytes(value) {
+    let bytes = 0;
+    for (const char of value) {
+      const code = char.codePointAt(0);
+      bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  function homeRecommendations(resources, limit) {
+    const first = new Map();
+    for (const resource of resources) {
+      const summary = playlist(resource);
+      if (!summary || first.has(summary.id)) continue;
+      const entity = resource.entity ?? resource;
+      const item = entity.playlist ?? entity;
+      const description = [item.description, item.intro].find(value => typeof value === 'string' && value.trim());
+      // The published manifest does not authorize native recommendation artwork.
+      first.set(summary.id, { summary, description });
+    }
+    const chosen = [...first.values()].slice(0, limit);
+    const ordered = chosen.map(item => item.summary);
+    let room = 128 * 1024 - utf8Bytes(JSON.stringify({ recommendedPlaylists: ordered, newSongs: [], rankings: [] }));
+    for (const { summary, description } of chosen) {
+      if (!description || room <= 0) continue;
+      const bounded = Array.from(description).slice(0, 4096).join('');
+      const width = ',"description":'.length + utf8Bytes(JSON.stringify(bounded));
+      if (width <= room) {
+        summary.description = bounded;
+        room -= width;
+      }
+    }
+    return ordered;
+  }
+
+  async function recommended(limit, host, project = resources => unique(resources.map(playlist))) {
     const data = await request(host, mobile, '/luna/discover/mix', { body: { count: Math.min(50, Math.max(1, limit)) } });
-    return unique(records(data.inner_block).flatMap(block => records(block.resources)).map(playlist)).slice(0, limit);
+    return project(records(data.inner_block).flatMap(block => records(block.resources)), limit).slice(0, limit);
   }
 
   async function findPlaylists(query, page, pageSize, host) {
@@ -387,7 +422,7 @@
       });
     },
     async homeFeed(playlistLimit, _newSongLimit, _rankingLimit, host) {
-      return { recommendedPlaylists: await recommended(playlistLimit, host), newSongs: [], rankings: [] };
+      return { recommendedPlaylists: await recommended(playlistLimit, host, homeRecommendations), newSongs: [], rankings: [] };
     },
     playlists: (page, pageSize, host) => findPlaylists('', page, pageSize, host),
     searchPlaylists: findPlaylists,
