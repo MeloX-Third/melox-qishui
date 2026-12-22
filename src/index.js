@@ -10,6 +10,22 @@
   };
   const fail = code => { throw { code }; };
 
+  // catalogRead is injected only for this invocation after the host selects an exact
+  // reviewed operation. It is not a discovery API; a selected failure is terminal.
+  const carReads = Object.freeze({search:'qishui.car.search.v1', lyrics:'qishui.car.lyrics.v1',
+    isFavorite:'qishui.car.favorite-state.v1'});
+  const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  async function carRead(host, method, args) {
+    if (typeof host.catalogRead !== 'function') fail('UNSUPPORTED_OPERATION');
+    const reply = await host.catalogRead(carReads[method], args);
+    if (!object(reply) || !Number.isInteger(reply.status)) fail('PLUGIN_ERROR');
+    if (reply.status !== 200) {
+      const errors = {401:'LOGIN_REQUIRED',403:'PERMISSION_DENIED',404:'NOT_FOUND',429:'RATE_LIMITED'};
+      fail(errors[reply.status] || 'NETWORK_REQUEST_FAILED');
+    }
+    if (!object(reply.data)) fail('PLUGIN_ERROR');
+    return reply.data;
+  }
   async function request(host, origin, path, { query = {}, body, privateRead = false } = {}) {
     if (privateRead && (!host.account || origin !== pc || !['/luna/pc/me', '/luna/pc/me/playlist'].includes(path))) fail('LOGIN_REQUIRED');
     const parameters = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
@@ -362,6 +378,11 @@
     async isFavorite(track, host) {
       if (host.account?.id !== 'qishui-car') fail('LOGIN_REQUIRED');
       if (typeof track?.id !== 'string' || !identity(track.id)) fail('INVALID_ARGUMENT');
+      if (host.catalogRead !== undefined) {
+        const data=await carRead(host,'isFavorite',{id:track.id});
+        if (typeof data.favorite!=='boolean') fail('PLUGIN_ERROR');
+        return data.favorite;
+      }
       return carLibrary(host);
     },
     async setFavorite(track, favorite, host) {
@@ -400,12 +421,30 @@
       return result;
     },
     async search(query, page, pageSize, host) {
+      if (typeof query !== 'string') fail('INVALID_ARGUMENT');
       if (!query.trim()) return { items: [], page, pageSize, hasMore: false };
-      if (host.nativeCatalog?.qishuiSearch) {
-        const result = await host.nativeCatalog.qishuiSearch();
+      if (host.catalogRead !== undefined || host.nativeCatalog?.qishuiSearch) {
+        const scoped = host.catalogRead !== undefined;
+        if (scoped && (typeof query!=='string' || query.length>1024 || !Number.isInteger(page) ||
+            page<1 || page>500 || !Number.isInteger(pageSize) || pageSize<1 || pageSize>100)) fail('INVALID_ARGUMENT');
+        const result = scoped ? await carRead(host,'search',{query:query.trim(),page,pageSize}) : await host.nativeCatalog.qishuiSearch();
         if (!Array.isArray(result?.rows) || typeof result.hasMore !== 'boolean' || result.rows.length > pageSize) fail('PLUGIN_ERROR');
         const items = result.rows.map(row => {
-          const value = track(row);
+          if (scoped && (!object(row) || typeof row.id!=='string' || !identity(row.id) ||
+              typeof row.name!=='string' || !row.name.trim() || row.name.length>1024 ||
+              !Array.isArray(row.qualityKeys) || row.qualityKeys.length>9 ||
+              row.qualityKeys.some(k=>typeof k!=='string'||!['hires','hi_res','lossless','higher','highest','high','medium','standard'].includes(k)) ||
+              (row.artworkUrl!==undefined && (typeof row.artworkUrl!=='string' ||
+                !/^https:\/\/p3\.douyinpic\.com\/aweme\/(?:720x720|1080x1080)\/[A-Za-z0-9/_~.%-]{1,512}$/.test(row.artworkUrl))))) fail('PLUGIN_ERROR');
+          if (scoped) {
+            const reference=(v,max)=>object(v)&&typeof v.name==='string'&&v.name.trim()&&v.name.length<=max&&
+              (v.id===undefined||(typeof v.id==='string'&&identity(v.id)));
+            if (!Array.isArray(row.artists)||row.artists.length>16||row.artists.some(a=>!reference(a,512))||
+                (row.album!==undefined&&!reference(row.album,1024))||
+                (row.duration_ms!==undefined&&(!Number.isInteger(row.duration_ms)||row.duration_ms<1||row.duration_ms>86400000))) fail('PLUGIN_ERROR');
+          }
+          // Never let an unexpected provider wrapper replace the vetted ID/title.
+          const value = track(scoped ? {id:row.id,name:row.name,artists:row.artists,album:row.album,duration_ms:row.duration_ms} : row);
           if (!value || typeof row.id !== 'string' || !Array.isArray(row.qualityKeys)) fail('PLUGIN_ERROR');
           const bestQuality = carQuality(row.qualityKeys);
           const artworkUrl = row.artworkUrl;
@@ -454,6 +493,11 @@
     async lyrics(item, host) {
       const id = identity(item.id);
       if (!id) return { lines: [] };
+      if (host.catalogRead !== undefined) {
+        const data=await carRead(host,'lyrics',{id});
+        if (typeof data.content!=='string' || data.content.length>24000) fail('PLUGIN_ERROR');
+        return lyrics({lyric:{content:carLyrics(data.content).lrc}});
+      }
       if (host.nativeCatalog?.qishuiLyrics) {
         let raw;
         try { raw = await host.nativeCatalog.qishuiLyrics(); }
