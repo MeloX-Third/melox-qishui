@@ -418,7 +418,20 @@
           query: { aid: '386088', app_name: 'luna_pc', version_name: '3.0.0', version_code: '30000000', device_platform: 'windows', q: query.trim(), cursor, search_method: 'input' },
         });
         const grouped = records(data.result_groups).flatMap(group => records(group.data));
-        return { items: unique((grouped.length ? grouped : records(data.tracks)).map(track)), next: data.has_more ? String(data.next_cursor ?? data.cursor ?? '') : '' };
+        // Qishui's PC search supplies an entire batch, not one client-sized page.
+        // Keep the first metadata row for an ID, as the native distinctBy does.
+        const seen = new Set(), items = [];
+        for (const row of grouped.length ? grouped : records(data.tracks)) {
+          const item = track(row);
+          if (item && !seen.has(item.id)) { seen.add(item.id); items.push(item); }
+        }
+        const cursorText = value => typeof value === 'string' ? value :
+          Number.isSafeInteger(value) ? String(value) : '';
+        const primary = cursorText(data.next_cursor);
+        const next = primary.trim() ? primary : cursorText(data.cursor);
+        const more = data.has_more === true ||
+          (typeof data.has_more === 'string' && data.has_more.toLowerCase() === 'true');
+        return { items, next: items.length && more && next.trim() ? next : '' };
       });
     },
     async homeFeed(playlistLimit, _newSongLimit, _rankingLimit, host) {

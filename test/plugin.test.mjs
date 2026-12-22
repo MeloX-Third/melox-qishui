@@ -116,3 +116,25 @@ test('guest catalog preserves native boolean availability for textual false', as
   assert.deepEqual(Array.from(r.items, t => t.availability),
     ['unknown','unknown','unknown','playable','playable','playable','playable','playable','playable']);
 });
+
+test('guest PC search keeps the first metadata row and resumes a nonblank alternate cursor', async () => {
+  const cursors=[];
+  const client=host(url=>{
+    const cursor=url.searchParams.get('cursor'); cursors.push(cursor);
+    return cursor==='0' ? {result_groups:[{data:[{entity:{track:{id:'11',name:'First'}}},
+      {id:'11',name:'Wrong'}, {id:'12',name:'Second'}]}],has_more:'TRUE',next_cursor:' ',cursor:' opaque '}
+      : {tracks:[{id:'13',name:'Last'}],has_more:'false',next_cursor:'not-used'};
+  });
+  const first=await plugin.search('pc',1,1,client);
+  const second=await plugin.search('pc',2,1,client);
+  const third=await plugin.search('pc',3,1,client);
+  assert.deepEqual([first.items[0].title,second.items[0].title,third.items[0].title],['First','Second','Last']);
+  assert.deepEqual(cursors,['0','0',' opaque ']); assert.equal(third.hasMore,false);
+  await assert.rejects(plugin.search('pc',4,1,client),{code:'NOT_FOUND'});
+});
+test('guest PC search stops when a batch has no recognizable tracks', async()=>{
+  const client=host(()=>({tracks:[{id:'invalid',name:'x'}],has_more:true,next_cursor:'unused'}));
+  const result=await plugin.search('pc',1,5,client);
+  assert.equal(result.items.length,0); assert.equal(result.hasMore,false);
+  await assert.rejects(plugin.search('pc',2,5,client),{code:'NOT_FOUND'});
+});
