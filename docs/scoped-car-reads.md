@@ -40,3 +40,14 @@ opaque decimal ID, and collections are never editable. Track identifiers and inp
 adapter further restricts it to simple HTTPS paths on p3.douyinpic.com. No credential,
 media URL, or unknown response field is forwarded. An ownership mismatch, absent account,
 expired grant, or invalid projection is terminal for an already-selected operation.
+
+## Separate inactive write proposal
+Only setFavorite/favorites may receive catalogMutate for qishui.car.favorite-write.v1.
+It is not a read grant. Its single-use ticket must bind the exact original string track
+ID and boolean action, signed-in account revision, approved archive and explicit intent.
+The host must consume that ticket at most once across retries or lost responses; if it
+cannot supply these guarantees it must not select this operation. Return status 200
+and {id,favorite,committed:true} only for a known commit. Lost receipts, stale sessions,
+denials, malformed receipts and thrown errors must never cause another dispatch or
+fallback. A later caller must not infer that an unknown write failed or succeeded.
+No generic write backend is installed. This proposal does not change media rights.

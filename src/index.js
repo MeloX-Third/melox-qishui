@@ -443,6 +443,22 @@
     async setFavorite(track, favorite, host) {
       if (host.account?.id !== 'qishui-car') fail('LOGIN_REQUIRED');
       if (typeof track?.id !== 'string' || !identity(track.id) || typeof favorite !== 'boolean') fail('INVALID_ARGUMENT');
+      // This capability is separate from catalogRead. The host owns a single-use
+      // invocation ticket bound to the original method, target, action and session.
+      const mutate=host.catalogMutate;
+      if (mutate!==undefined) {
+        if (typeof mutate!=='function') fail('UNSUPPORTED_OPERATION');
+        const id=track.id;
+        const reply=await mutate('qishui.car.favorite-write.v1',{id,favorite});
+        if (!object(reply)||!Number.isInteger(reply.status)) fail('PLUGIN_ERROR');
+        if (reply.status!==200) {
+          const errors={401:'LOGIN_REQUIRED',403:'PERMISSION_DENIED',409:'CONFLICT',429:'RATE_LIMITED'};
+          fail(errors[reply.status]||'NETWORK_REQUEST_FAILED');
+        }
+        const ack=reply.data;
+        if (!object(ack)||ack.id!==id||ack.favorite!==favorite||ack.committed!==true) fail('CONFLICT');
+        return;
+      }
       if (!host.nativeCatalog?.favorite) fail('UNSUPPORTED_OPERATION');
       await host.nativeCatalog.favorite({id: track.id, favorite});
     },
