@@ -20,3 +20,23 @@ qualityKeys, and optional, separately authorized artworkUrl. No raw provider env
 An empty lyrics result is terminal. Non-200 responses and transport errors are terminal
 once selected; no second request through nativeCatalog or guest HTTP. Mutations, profile,
 library pages, media, and permission activation are not part of these descriptors.
+
+## Selected car account collection reads
+These operations require a current pinned car session generation, including final
+revalidation immediately before releasing the response. The projected account ID is
+the existing host pseudonym, not a provider ID. The host must check the archive and
+method-specific capability and verify arguments against the invocation.
+
+| Method / capability | Operation | Args | Successful data |
+| --- | --- | --- | --- |
+| accountSummary / userLibrary | qishui.car.profile.v1 | {} | {id: lower-hex 64, displayName} |
+| authenticationStatus / authentication | qishui.car.auth-status.v1 | {} | same profile; only a verified active account may be returned |
+| userPlaylists / userLibrary | qishui.car.playlists.v1 | {page,pageSize} | {page,pageSize,items,hasMore,total?} |
+| playlistDetail / playlists | qishui.car.playlist-detail.v1 | {id,page,pageSize} | {summary,tracks:page} |
+
+Page and size are integers in 1..100; page echoes must match. Summary id is the requested
+opaque decimal ID, and collections are never editable. Track identifiers and input order
+(including duplicates) are preserved. Only authorized artwork may be projected; the
+adapter further restricts it to simple HTTPS paths on p3.douyinpic.com. No credential,
+media URL, or unknown response field is forwarded. An ownership mismatch, absent account,
+expired grant, or invalid projection is terminal for an already-selected operation.

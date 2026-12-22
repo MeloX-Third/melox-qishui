@@ -13,7 +13,8 @@
   // catalogRead is injected only for this invocation after the host selects an exact
   // reviewed operation. It is not a discovery API; a selected failure is terminal.
   const carReads = Object.freeze({search:'qishui.car.search.v1', lyrics:'qishui.car.lyrics.v1',
-    isFavorite:'qishui.car.favorite-state.v1'});
+    isFavorite:'qishui.car.favorite-state.v1',accountSummary:'qishui.car.profile.v1',
+    authenticationStatus:'qishui.car.auth-status.v1',userPlaylists:'qishui.car.playlists.v1',playlistDetail:'qishui.car.playlist-detail.v1'});
   const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   async function carRead(host, method, args) {
     if (typeof host.catalogRead !== 'function') fail('UNSUPPORTED_OPERATION');
@@ -227,13 +228,67 @@
     return { items: all.slice(offset, offset + pageSize), page, pageSize, total: all.length, hasMore: offset + pageSize < all.length };
   }
 
+  // Read only the explicit projection; nothing from an unbound raw response is forwarded.
+  const validated = value => { if (!value) fail('PLUGIN_ERROR'); };
+  const exactId = id => typeof id === 'string' && Boolean(identity(id));
+  const boundedText = (s,max) => typeof s==='string' && s.trim().length>0 && s.length<=max;
+  const count = n => Number.isSafeInteger(n) && n>=0;
+  function artwork(v) {
+    validated(typeof v==='string' && /^https:\/\/p3\.douyinpic\.com\/[A-Za-z0-9/_~.%-]{1,1024}$/.test(v));
+    return v;
+  }
+  function carPlaylist(v) {
+    validated(object(v)&&exactId(v.id)&&boundedText(v.title,1024)&&v.isEditable===false);
+    const out={id:v.id,title:v.title,isEditable:false};
+    for(const [key,max] of [['creatorName',1024],['description',4096]]) if(v[key]!==undefined){
+      validated(boundedText(v[key],max));out[key]=v[key];
+    }
+    if(v.trackCount!==undefined){validated(count(v.trackCount)&&v.trackCount<=2147483647);out.trackCount=v.trackCount;}
+    if(v.artworkUrl!==undefined)out.artworkUrl=artwork(v.artworkUrl);
+    return out;
+  }
+  function carTrack(v) {
+    validated(object(v)&&exactId(v.id)&&boundedText(v.title,1024)&&Array.isArray(v.artists)&&v.artists.length>=1&&v.artists.length<=32&&
+      ['unknown','playable','previewOnly','loginRequired','subscriptionRequired','regionRestricted','copyrightRestricted','unavailable'].includes(v.availability));
+    const ref=(r,max)=>{validated(object(r)&&boundedText(r.name,max)&&(r.id===undefined||exactId(r.id)));
+      return {name:r.name,...(r.id===undefined?{}:{id:r.id})};};
+    const out={id:v.id,title:v.title,artists:v.artists.map(r=>ref(r,512)),availability:v.availability};
+    if(v.album!==undefined){out.album=ref(v.album,1024);if(v.album.artworkUrl!==undefined)out.album.artworkUrl=artwork(v.album.artworkUrl);}
+    if(v.artworkUrl!==undefined)out.artworkUrl=artwork(v.artworkUrl);
+    if(v.durationMs!==undefined){validated(Number.isInteger(v.durationMs)&&v.durationMs>=1&&v.durationMs<=86400000);out.durationMs=v.durationMs;}
+    if(v.bestQuality!==undefined){validated(['standard','high','lossless','hiResolution','immersive','master'].includes(v.bestQuality));out.bestQuality=v.bestQuality;}
+    return out;
+  }
+  async function boundCollection(host,method,args) {
+    if (host.catalogRead===undefined) return carLibrary(host);
+    if (host.account?.id!=='qishui-car') fail('LOGIN_REQUIRED');
+    const paged=method==='userPlaylists'||method==='playlistDetail';
+    if (paged && (![args.page,args.pageSize].every(n=>Number.isInteger(n)&&n>=1&&n<=100)||
+      (method==='playlistDetail'&&!exactId(args.id)))) fail('INVALID_ARGUMENT');
+    const data=await carRead(host,method,args);
+    if(!paged){
+      validated(typeof data.id==='string'&&/^[a-f0-9]{64}$/.test(data.id)&&boundedText(data.displayName,512));
+      const account={id:data.id,displayName:data.displayName,subtitle:'汽水音乐车机'};
+      return method==='accountSummary'?account:{type:'signedIn',account};
+    }
+    const pageOf=(v,project)=>{
+      validated(object(v)&&v.page===args.page&&v.pageSize===args.pageSize&&Array.isArray(v.items)&&
+        v.items.length<=args.pageSize&&typeof v.hasMore==='boolean'&&(v.total===undefined||count(v.total)));
+      return {page:v.page,pageSize:v.pageSize,items:v.items.map(project),hasMore:v.hasMore,...(v.total===undefined?{}:{total:v.total})};
+    };
+    if(method==='userPlaylists')return pageOf(data,carPlaylist);
+    const summary=carPlaylist(data.summary);
+    if(summary.id!==args.id)fail('CONFLICT');
+    return {summary,tracks:pageOf(data.tracks,carTrack)};
+  }
+
   function carLibrary(host) {
     if (!host.nativeCatalog?.library) fail('UNSUPPORTED_OPERATION');
     return host.nativeCatalog.library();
   }
 
   async function accountSummary(host) {
-    if (host.account?.id === 'qishui-car') return carLibrary(host);
+    if (host.catalogRead!==undefined || host.account?.id === 'qishui-car') return boundCollection(host,'accountSummary',{});
     if (!host.account) return null;
     const data = await request(host, pc, '/luna/pc/me', {query: {aid: '386088'}, privateRead: true});
     const profile = data.my_info ?? data.user ?? data;
@@ -393,7 +448,7 @@
     },
     accountSummary,
     async authenticationStatus(host) {
-      if (host.account?.id === 'qishui-car') return carLibrary(host);
+      if (host.catalogRead!==undefined || host.account?.id === 'qishui-car') return boundCollection(host,'authenticationStatus',{});
       if (!host.account) return {type: 'signedOut'};
       try { return {type: 'signedIn', account: await accountSummary(host)}; }
       catch (error) {
@@ -402,7 +457,7 @@
       }
     },
     async userPlaylists(page, pageSize, host) {
-      if (host.account?.id === 'qishui-car') return carLibrary(host);
+      if (host.catalogRead!==undefined || host.account?.id === 'qishui-car') return boundCollection(host,'userPlaylists',{page,pageSize});
       if (!host.account) fail('LOGIN_REQUIRED');
       const data = await request(host, pc, '/luna/pc/me/playlist', {
         query: {aid: '386088', iid: '27960026095955', version_code: '30020100'}, privateRead: true,
@@ -479,7 +534,7 @@
     playlists: (page, pageSize, host) => findPlaylists('', page, pageSize, host),
     searchPlaylists: findPlaylists,
     async playlistDetail(id, page, pageSize, host) {
-      if (host.account?.id === 'qishui-car') return carLibrary(host);
+      if (host.catalogRead!==undefined || host.account?.id === 'qishui-car') return boundCollection(host,'playlistDetail',{id,page,pageSize});
       if (!identity(id)) fail('INVALID_ARGUMENT');
       let summary = { id, title: '汽水音乐歌单' };
       const tracks = await pageFor(host, { kind: 'playlist', identity: JSON.stringify([id, pageSize]) }, page, pageSize, '', async cursor => {

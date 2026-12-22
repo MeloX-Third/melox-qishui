@@ -28,3 +28,33 @@ test('lyrics and favorite state have disjoint ops, no retry and no fallthrough',
  await assert.rejects(plugin.isFavorite({id},selected(()=>({status:200,data:{favorite:'false'}}))),{code:'PLUGIN_ERROR'});
  await assert.rejects(plugin.lyrics({id},selected(()=>{throw {code:'CANCELLED'}})),{code:'CANCELLED'});
 });
+
+test('account profile and authentication use distinct scopes; no private fields escape',async()=>{
+ const name=' Listener ',alias='a'.repeat(64),ops=[];
+ const h=selected((op,args)=>{ops.push(op);assert.equal(Object.keys(args).length,0);
+  return {status:200,data:{id:alias,displayName:name,extra:'ignored'}}});
+ const profile=await plugin.accountSummary(h), auth=await plugin.authenticationStatus(h);
+ assert.deepEqual(ops,['qishui.car.profile.v1','qishui.car.auth-status.v1']);
+ assert.deepEqual(Object.keys(profile).sort(),['displayName','id','subtitle']);
+ assert.equal(profile.id,alias);assert.equal(auth.type,'signedIn');assert.equal(auth.account.id,alias);
+ await assert.rejects(plugin.accountSummary({account:{id:'pc'},catalogRead:closed}),{code:'LOGIN_REQUIRED'});
+ await assert.rejects(plugin.authenticationStatus(selected(()=>({status:200,data:{id:'99',displayName:'wrong'}}))),{code:'PLUGIN_ERROR'});
+});
+test('bound collection page and playlist detail preserve ordering, counts and restrictions',async()=>{
+ const summary={id,title:'saved',isEditable:false,trackCount:0,extra:'ignored'};
+ const track={id:'100',title:'track',availability:'subscriptionRequired',artists:[{id:'9',name:'a'}],bestQuality:'lossless'};
+ const page=items=>({items,hasMore:false,page:2,pageSize:3,total:7});
+ const host=selected((op,args)=>{assert.equal(args.page,2);assert.equal(args.pageSize,3);
+  if(op==='qishui.car.playlists.v1')return {status:200,data:page([summary])};
+  assert.equal(op,'qishui.car.playlist-detail.v1');assert.equal(args.id,id);
+  return {status:200,data:{summary,tracks:page([track,{...track,title:'duplicate row'}])}}});
+ const ps=await plugin.userPlaylists(2,3,host);assert.equal(ps.items[0].trackCount,0);assert.equal(ps.items[0].extra,undefined);
+ const pd=await plugin.playlistDetail(id,2,3,host);assert.equal(pd.tracks.items[1].title,'duplicate row');assert.equal(pd.tracks.items[0].availability,'subscriptionRequired');
+ const reply=data=>selected(()=>({status:200,data}));
+ await assert.rejects(plugin.playlistDetail('10',2,3,reply({summary,tracks:page([])})),{code:'CONFLICT'});
+ await assert.rejects(plugin.userPlaylists(1,3,reply(page([]))),{code:'PLUGIN_ERROR'});
+ await assert.rejects(plugin.userPlaylists(0,3,selected(closed)),{code:'INVALID_ARGUMENT'});
+ await assert.rejects(plugin.userPlaylists(2,3,reply(page([{...summary,isEditable:true}]))),{code:'PLUGIN_ERROR'});
+ await assert.rejects(plugin.playlistDetail(id,2,3,reply({summary,tracks:page([{...track,artworkUrl:'https://bad.test/art'}])})),{code:'PLUGIN_ERROR'});
+ await assert.rejects(plugin.userPlaylists(2,3,selected(()=>({status:403}))),{code:'PERMISSION_DENIED'});
+});
