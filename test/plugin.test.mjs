@@ -107,3 +107,12 @@ test('account and private playlist calls are scoped to the PC origin; catalog st
   mock.http.request = async () => ({status: 401, body: ''});
   assert.equal((await plugin.authenticationStatus(mock)).type, 'expired');
 });
+
+test('guest catalog preserves native boolean availability for textual false', async () => {
+  const flags = [false, 'false', 'FALSE', true, 'true', 'no', null, 0, undefined];
+  const r = await plugin.search('mixed rows', 1, 10, host(() => ({ tracks: flags.map((flag, n) => ({
+    id: String(1+n), name: 'Song', is_playable: flag
+  })) })));
+  assert.deepEqual(Array.from(r.items, t => t.availability),
+    ['unknown','unknown','unknown','playable','playable','playable','playable','playable','playable']);
+});

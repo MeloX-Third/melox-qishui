@@ -49,7 +49,7 @@
       id, title: title.slice(0, 1024),
       artists: artists.length ? artists.slice(0, 32) : [{ name: '未知歌手' }],
       ...(album ? { album: { name: album.slice(0, 1024), ...(albumId ? { id: albumId } : {}) } } : {}),
-      availability: item.is_playable === false ? 'unknown' : 'playable',
+      availability: (item.is_playable === false || (typeof item.is_playable === 'string' && item.is_playable.toLowerCase() === 'false')) ? 'unknown' : 'playable',
       ...(bitrate > 0 && bitrate <= 2147483647 ? { bestBitrate: bitrate, bestQuality } : {}),
       ...(Number.isInteger(duration) && duration > 0 && duration <= 86400000 ? { durationMs: duration } : {}),
     };
