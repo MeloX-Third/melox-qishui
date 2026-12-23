@@ -138,3 +138,11 @@ test('guest PC search stops when a batch has no recognizable tracks', async()=>{
   assert.equal(result.items.length,0); assert.equal(result.hasMore,false);
   await assert.rejects(plugin.search('pc',2,5,client),{code:'NOT_FOUND'});
 });
+
+test('empty or invalid HTTP success bodies are reported as a failed request', async () => {
+  for (const body of ['', '<html>', 'null', '[]']) {
+    const mock = host(() => ({}));
+    mock.http.request = async () => ({status: 200, body});
+    await assert.rejects(plugin.search('test', 1, 5, mock), {code: 'NETWORK_REQUEST_FAILED'});
+  }
+});

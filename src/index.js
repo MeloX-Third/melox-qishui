@@ -40,8 +40,10 @@
     if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
     if (response.status === 404) fail('NOT_FOUND');
     if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
-    const data = JSON.parse(response.body);
-    if (!data || Number(data.status_code ?? data.error_code ?? data.status_info?.status_code ?? 0) !== 0) fail('PLUGIN_ERROR');
+    let data;
+    try { data = JSON.parse(response.body); } catch { fail('NETWORK_REQUEST_FAILED'); }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) fail('NETWORK_REQUEST_FAILED');
+    if (Number(data.status_code ?? data.error_code ?? data.status_info?.status_code ?? 0) !== 0) fail('PLUGIN_ERROR');
     return data;
   }
 
